@@ -196,3 +196,5 @@
 "小红书配置回读校验失败，已恢复写入前的配置" = "Xiaohongshu config verification failed; previous config restored";
 "QQ 号：%@" = "QQ number: %@";
 "微信号：%@" = "WeChat ID: %@";
+"如已安装 TikTok，请先打开一次并完全退出，再点「重新检测」" = "If TikTok is installed, open it once, quit it completely, then tap Rescan.";
+"未找到 TikTok 实验配置，请先打开 TikTok 并登录一次后完全退出重试" = "TikTok experiment config not found. Open TikTok and log in once, quit it completely, then try again.";

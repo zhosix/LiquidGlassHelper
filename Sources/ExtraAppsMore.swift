@@ -688,9 +688,40 @@ extension ExtraAppsStore {
         return ok
     }
 
+    /// 定位 TikTok 容器：优先偏好 plist 标记；未命中时兜底扫描（未落盘偏好 / 改包名）：
+    /// 1) Preferences 下存在 com.zhiliaoapp.musically*.plist；
+    /// 2) 容器有 TikTok 的 UnifyStorage.sqlite 且含 com.ttk.* 行（区别于抖音）。
+    private static func tiktokLocate() -> String? {
+        if let c = WCAppContainerFind(tiktokCacheKey, tiktokMarkers, nil) { return c }
+        let fm = FileManager.default
+        for container in WCAllAppDataContainers(nil) {
+            let prefsDir = container + "/Library/Preferences"
+            let names = (try? fm.contentsOfDirectory(atPath: prefsDir)) ?? []
+            if names.contains(where: { $0.hasPrefix("com.zhiliaoapp.musically") && $0.hasSuffix(".plist") }) {
+                UserDefaults.standard.set(container, forKey: tiktokCacheKey)
+                return container
+            }
+            let dbPath = tiktokDBPath(container)
+            guard fm.fileExists(atPath: dbPath), let db = tiktokOpenDB(dbPath, readOnly: true) else { continue }
+            var st: OpaquePointer?
+            var match = false
+            if sqlite3_prepare_v2(db, "SELECT 1 FROM UNIFYTABLE WHERE KEY LIKE 'com.ttk.%' LIMIT 1", -1, &st, nil) == SQLITE_OK {
+                match = sqlite3_step(st) == SQLITE_ROW
+            }
+            sqlite3_finalize(st)
+            sqlite3_close(db)
+            if match {
+                UserDefaults.standard.set(container, forKey: tiktokCacheKey)
+                return container
+            }
+        }
+        return nil
+    }
+
     static func tiktokProbe() -> ProbeResult {
-        guard let container = WCAppContainerFind(tiktokCacheKey, tiktokMarkers, nil) else {
-            return ProbeResult(available: false, enabled: false, status: L("未检测到应用"))
+        guard let container = tiktokLocate() else {
+            return ProbeResult(available: false, enabled: false, status: L("未检测到应用"),
+                               detail: L("如已安装 TikTok，请先打开一次并完全退出，再点「重新检测」"))
         }
         guard let db = tiktokOpenDB(tiktokDBPath(container), readOnly: true) else {
             return ProbeResult(available: false, enabled: false, status: L("未检测到应用"),
@@ -700,14 +731,14 @@ extension ExtraAppsStore {
         guard let data = tiktokReadRow(db, "com.aweme.abtestManager.persistDataKey"),
               let enabled = tiktokEnabled(data) else {
             return ProbeResult(available: false, enabled: false, status: L("未检测到应用"),
-                               detail: L("未找到 TikTok 实验配置"))
+                               detail: L("未找到 TikTok 实验配置，请先打开 TikTok 并登录一次后完全退出重试"))
         }
         return ProbeResult(available: true, enabled: enabled, status: enabled ? L("已开启") : L("未开启"),
                            detail: enabled ? L("底栏玻璃实验已写入并锁定") : L("TikTok AB 实验"))
     }
 
     static func tiktokApply(_ enabled: Bool) throws {
-        guard let container = WCAppContainerFind(tiktokCacheKey, tiktokMarkers, nil) else {
+        guard let container = tiktokLocate() else {
             throw ExtraAppError.failed(L("未找到 TikTok 数据容器"))
         }
         let dbPath = tiktokDBPath(container)
