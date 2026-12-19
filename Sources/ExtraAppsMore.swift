@@ -514,7 +514,10 @@ extension ExtraAppsStore {
 extension ExtraAppsStore {
     static let tiktokBundleID = "com.zhiliaoapp.musically"
     static let tiktokCacheKey = "liquidglasshelper.container.tiktok"
-    static let tiktokMarkers = [["Library/Preferences/com.zhiliaoapp.musically.plist"]]
+    static let tiktokMarkers = [
+        ["Library/Preferences/com.zhiliaoapp.musically.plist"],
+        ["Library/Preferences/com.ss.iphone.ugc.Ame.plist"],
+    ]
     static let tiktokDomain = "com.aweme.AWEStorage.foundation"
     static let tiktokRows = [
         "com.aweme.abtestManager.persistDataKey",
@@ -694,13 +697,18 @@ extension ExtraAppsStore {
     private static func tiktokLocate() -> String? {
         if let c = WCAppContainerFind(tiktokCacheKey, tiktokMarkers, nil) { return c }
         let fm = FileManager.default
+        let prefixes = ["com.zhiliaoapp.musically", "com.ss.iphone.ugc.Ame"]
         for container in WCAllAppDataContainers(nil) {
             let prefsDir = container + "/Library/Preferences"
             let names = (try? fm.contentsOfDirectory(atPath: prefsDir)) ?? []
-            if names.contains(where: { $0.hasPrefix("com.zhiliaoapp.musically") && $0.hasSuffix(".plist") }) {
+            if names.contains(where: { name in
+                name.hasSuffix(".plist") && prefixes.contains(where: { name.hasPrefix($0) })
+            }) {
                 UserDefaults.standard.set(container, forKey: tiktokCacheKey)
                 return container
             }
+            // 抖音（com.ss.iphone.ugc.Aweme）不是 TikTok，跳过
+            if names.contains(where: { $0.hasPrefix("com.ss.iphone.ugc.Aweme") }) { continue }
             let dbPath = tiktokDBPath(container)
             guard fm.fileExists(atPath: dbPath), let db = tiktokOpenDB(dbPath, readOnly: true) else { continue }
             var st: OpaquePointer?
