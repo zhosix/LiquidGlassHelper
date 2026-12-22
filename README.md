@@ -1,6 +1,6 @@
 简体中文 | [English](#english)
 
-# 液态玻璃助手 1.0.5（LiquidGlassHelper）
+# 液态玻璃助手 1.0.6（LiquidGlassHelper）
 
 GitHub 仓库：**https://github.com/zhosix/LiquidGlassHelper**
 
@@ -14,7 +14,7 @@ GitHub 仓库：**https://github.com/zhosix/LiquidGlassHelper**
 
 | 文件 | 适用方式 | 说明 |
 |---|---|---|
-| `LiquidGlassHelper-1.0.5.ipa` | SideKite / AltStore / SideStore / Impactor / Sideloadly / LiveContainer | ad-hoc 签名，由侧载工具用自己的证书重签并写入匹配的 `application-identifier` |
+| `LiquidGlassHelper-1.0.6.ipa` | SideKite / AltStore / SideStore / Impactor / Sideloadly / LiveContainer | ad-hoc 签名，由侧载工具用自己的证书重签并写入匹配的 `application-identifier` |
 
 > 直接安装到自己的设备：见「构建与打包」，用你自己的 Apple ID 自动签名即可（需已注册设备），仓库不提供开发者证书签名的 IPA。
 
@@ -83,7 +83,7 @@ GPL-3.0。基于 [lostfnm/hotd0g](https://github.com/lostfnm/hotd0g)、[iOSVNNew
 
 ## English
 
-**Liquid Glass Helper 1.0.5** — GitHub: **https://github.com/zhosix/LiquidGlassHelper**
+**Liquid Glass Helper 1.0.6** — GitHub: **https://github.com/zhosix/LiquidGlassHelper**
 
 Enable the Liquid Glass UI on non-Duo (straight) iPhones for WeChat, QQ, X, Weibo, Taobao, Xiaohongshu, Bilibili, Dianping and TikTok, using only the apps' local experiment/rollout configuration — no injection, no re-signing, no jailbreak.
 
@@ -95,7 +95,7 @@ UI languages: 简体中文 / English / Tiếng Việt / العربية / Рус�
 
 | File | Works with | Notes |
 |---|---|---|
-| `LiquidGlassHelper-1.0.5.ipa` | SideKite / AltStore / SideStore / Impactor / Sideloadly / LiveContainer | ad-hoc signed; the sideloading tool re-signs it with your certificate and a matching `application-identifier` |
+| `LiquidGlassHelper-1.0.6.ipa` | SideKite / AltStore / SideStore / Impactor / Sideloadly / LiveContainer | ad-hoc signed; the sideloading tool re-signs it with your certificate and a matching `application-identifier` |
 
 > To install directly on your own device, see “Build & Package” below and let your own Apple ID sign it automatically (a registered device is required). The repository does not provide developer-signed IPAs.
 

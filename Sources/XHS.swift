@@ -1,7 +1,7 @@
 //
 //  XHS.swift
 //  小红书液态玻璃本地配置：JSON 快照 + MMKV + 机型识别名单。
-//  页面方案参考 RedGlassSwitch phone-profile（GPL-3.0）。
+//  页面方案与稳定性校验参考 RedGlassSwitch / GlassForSlabs（GPL-3.0）。
 //
 
 import Foundation
@@ -21,8 +21,10 @@ private enum XHSError: LocalizedError {
 extension ExtraAppsStore {
     static let xhsModelKey = "ios_device_foldable_arr"
     static let xhsCacheKey = "ios_device_foldable_use_once"
+    static let xhsMainKey = "ios_liquid_glass_enable"
     private static let xhsRepresentationRelative = "Documents/XYStorageCoreRoot/Infra/storage.infra.configCenter/Files/storage.infra.configCenter.representation"
     private static let xhsSpecialRelative = "Documents/XYStorageCoreRoot/Infra/storage.infra.configCenter/KVPairs/specialCharacter"
+    private static let xhsMaxModelLength = 65
 
     static let xhsProfile: [String: Bool] = [
         "ios_applet_liquid_glass_adapter": true,
@@ -217,59 +219,6 @@ extension ExtraAppsStore {
         return data
     }
 
-    private static func xhsWriteFile(_ data: Data, to path: String) -> Bool {
-        let fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC)
-        guard fd >= 0 else { return false }
-        var ok = true
-        data.withUnsafeBytes { raw in
-            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else {
-                ok = false
-                return
-            }
-            var remaining = data.count
-            var offset = 0
-            while remaining > 0 {
-                let written = write(fd, base + offset, remaining)
-                if written <= 0 {
-                    if errno == EINTR { continue }
-                    ok = false
-                    break
-                }
-                offset += written
-                remaining -= written
-            }
-        }
-        if ok { fsync(fd) }
-        close(fd)
-        return ok
-    }
-
-    private static func xhsFlagsLocked(_ path: String) -> Bool {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return false }
-        return (st.st_flags & UInt32(UF_IMMUTABLE)) != 0
-    }
-
-    private static func xhsSetLock(_ path: String, locked: Bool) {
-        var st = stat()
-        guard lstat(path, &st) == 0 else { return }
-        var flags = st.st_flags
-        if locked {
-            flags |= UInt32(UF_IMMUTABLE)
-        } else {
-            flags &= ~UInt32(UF_IMMUTABLE)
-        }
-        _ = chflags(path, flags)
-    }
-
-    private static func xhsMachineModel() -> String? {
-        var size = 0
-        guard sysctlbyname("hw.machine", nil, &size, nil, 0) == 0, size > 0 else { return nil }
-        var value = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("hw.machine", &value, &size, nil, 0) == 0 else { return nil }
-        return value.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-    }
-
     private static func xhsRewriteText(_ text: String, booleans: [String: Bool]) throws -> String {
         let result = NSMutableString(string: text)
         var missing: [String] = []
@@ -308,16 +257,120 @@ extension ExtraAppsStore {
               let data = xhsReadFile(paths.json),
               let text = String(data: data, encoding: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? NSDictionary else { return }
-        let mainOn = (obj["ios_liquid_glass_enable"] as? NSNumber)?.boolValue ?? false
-        guard mainOn || xhsFlagsLocked(paths.json) else { return }
+        let mainOn = (obj[xhsMainKey] as? NSNumber)?.boolValue ?? false
+        guard mainOn || extraIsFrozen(paths.json) else { return }
         let booleans = Dictionary(uniqueKeysWithValues: xhsProfile.keys.map { ($0, false) })
         guard let updated = try? xhsRewriteText(text, booleans: booleans),
               let output = updated.data(using: .utf8) else { return }
-        let wasLocked = xhsFlagsLocked(paths.json)
-        if wasLocked { xhsSetLock(paths.json, locked: false) }
-        if xhsWriteFile(output, to: paths.json), wasLocked == false {
-            // 清理后保持解锁，避免残留不可变标记阻碍下次写入。
+        _ = extraWritePreservingMode(output, paths.json)
+    }
+
+    private static func xhsValidVersion(_ value: Any?) -> String? {
+        guard let string = value as? String, !string.isEmpty, string.utf8.count < 64 else { return nil }
+        let allowed = CharacterSet(charactersIn: "0123456789.")
+        guard string.rangeOfCharacter(from: allowed.inverted) == nil,
+              let first = string.unicodeScalars.first,
+              let last = string.unicodeScalars.last,
+              CharacterSet.decimalDigits.contains(first),
+              CharacterSet.decimalDigits.contains(last) else { return nil }
+        return string
+    }
+
+    /// 小红书最近运行版本必须是同一版本且为有效版本串，否则写入后会被升级/同步流程覆盖。
+    private static func xhsVerifyRecentLaunchVersion(_ container: String) throws {
+        let prefsPath = container + "/Library/Preferences/com.xingin.discover.plist"
+        guard xhsFileExists(prefsPath) else { return }
+        guard let (prefs, _) = readPlist(prefsPath) else { return }
+        guard let launched = xhsValidVersion(prefs["NowVersionHasLaunchedOnce"]),
+              let lastLaunch = xhsValidVersion(prefs["com.xycanvas.lastAppLaunchVersion"]) else {
+            throw XHSError.failed(L("小红书最近运行版本记录无效，请先打开当前版本的小红书并完全退出后重试"))
         }
+        guard launched == lastLaunch else {
+            throw XHSError.failed(L("小红书最近运行版本记录不一致，请先打开当前版本的小红书并完全退出后重试"))
+        }
+    }
+
+    private static func xhsFamilyPrefix(_ ident: String) -> String {
+        for family in ["iPhone", "iPad", "iPod"] where ident.hasPrefix(family) {
+            return family
+        }
+        return "iPhone"
+    }
+
+    private static func xhsFilteredModels(_ value: Any?, matchName: String? = nil) -> [String] {
+        let raw: [Any]
+        if let array = value as? [Any] {
+            raw = array
+        } else if let array = value as? [String] {
+            raw = array
+        } else {
+            return []
+        }
+        var out: [String] = []
+        var seen = Set<String>()
+        for item in raw {
+            guard let entry = item as? String, !entry.isEmpty,
+                  entry.utf8.count < xhsMaxModelLength else { continue }
+            if let matchName, !matchName.isEmpty, matchName.hasPrefix(entry) { continue }
+            if seen.insert(entry).inserted { out.append(entry) }
+        }
+        return out
+    }
+
+    private static func xhsModelMatches(_ models: [String], _ matchName: String) -> Bool {
+        guard !matchName.isEmpty else { return false }
+        return models.contains { !$0.isEmpty && matchName.hasPrefix($0) }
+    }
+
+    private struct XHSState {
+        let on: Bool
+        let jsonMaster: Bool
+        let jsonModel: Bool
+        let mmkvMaster: Bool
+        let mmkvModel: Bool
+        let jsonModels: [String]
+        let mmkvModels: [String]
+    }
+
+    private static func xhsEvaluate(json: [String: Any], map: [String: Data], matchName: String) -> XHSState {
+        let jsonMaster: Bool
+        if let value = json[xhsMainKey] {
+            if let number = value as? NSNumber {
+                jsonMaster = number.boolValue
+            } else if let string = value as? String {
+                jsonMaster = string.lowercased() == "true" || string == "1"
+            } else {
+                jsonMaster = false
+            }
+        } else {
+            jsonMaster = true
+        }
+        let jsonModels = xhsFilteredModels(json[xhsModelKey])
+        let jsonModel = xhsModelMatches(jsonModels, matchName)
+
+        var mmkvMaster = true
+        if let value = map[xhsMainKey] {
+            mmkvMaster = value.first.map { $0 != 0 } ?? false
+        }
+        let mmkvModels: [String]
+        if let archive = map[xhsModelKey],
+           let decoded = try? XHSConfigCodec.modelArray(fromArchive: archive) {
+            mmkvModels = xhsFilteredModels(decoded)
+        } else {
+            mmkvModels = []
+        }
+        let mmkvModel = xhsModelMatches(mmkvModels, matchName)
+        return XHSState(on: jsonMaster && mmkvMaster && jsonModel && mmkvModel,
+                        jsonMaster: jsonMaster, jsonModel: jsonModel,
+                        mmkvMaster: mmkvMaster, mmkvModel: mmkvModel,
+                        jsonModels: jsonModels, mmkvModels: mmkvModels)
+    }
+
+    private static func xhsConfigStillMatches(_ paths: XHSPaths, json: Data, mmkv: Data, crc: Data) -> Bool {
+        guard let jsonNow = xhsReadFile(paths.json),
+              let mmkvNow = xhsReadFile(paths.mmkv),
+              let crcNow = xhsReadFile(paths.crc) else { return false }
+        return jsonNow == json && mmkvNow == mmkv && crcNow == crc
     }
 
     static func xhsProbe() -> ProbeResult {
@@ -337,31 +390,33 @@ extension ExtraAppsStore {
             return ProbeResult(available: false, enabled: false, status: L("需 iOS 27.1+"),
                                detail: L("官方小红书 9.58+ 首页/底栏液态玻璃要求 iOS 27.1 及以上；注入小红书绕过插件后可在本系统开启。"))
         }
-        guard let data = xhsReadFile(paths.json),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? NSDictionary else {
-            return ProbeResult(available: false, enabled: false, status: L("未检测到应用"))
+        guard let jsonData = xhsReadFile(paths.json),
+              let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            return ProbeResult(available: false, enabled: false, status: L("配置格式不兼容"),
+                               detail: L("未找到小红书配置快照或 MMKV 文件"))
         }
-        let enabled = (obj["ios_liquid_glass_enable"] as? NSNumber)?.boolValue ?? false
+        guard let kvData = xhsReadFile(paths.mmkv),
+              let crcData = xhsReadFile(paths.crc) else {
+            return ProbeResult(available: false, enabled: false, status: L("配置格式不兼容"),
+                               detail: L(" · 未找到 MMKV"))
+        }
+        let map: [String: Data]
+        do {
+            map = try XHSConfigCodec.decodeMMKV(kvData, crc: crcData)
+        } catch {
+            return ProbeResult(available: false, enabled: false, status: L("配置格式不兼容"),
+                               detail: L(" · MMKV 校验失败") + " · " + error.localizedDescription)
+        }
+        let machine = extraMachineModel() ?? ""
+        let matchName = xhsDeviceNames[machine] ?? machine
+        let state = xhsEvaluate(json: obj, map: map, matchName: matchName)
         var detail = L("配置快照 %@ 项", "\(obj.count)")
-        if let kv = xhsReadFile(paths.mmkv), let crc = xhsReadFile(paths.crc) {
-            if let map = try? XHSConfigCodec.decodeMMKV(kv, crc: crc) {
-                var modelCount = 0
-                if let archive = map[xhsModelKey],
-                   let models = try? XHSConfigCodec.modelArray(fromArchive: archive) {
-                    modelCount = models.count
-                }
-                detail += L(" · MMKV %@ 项 · 机型 %@ 项", "\(map.count)", "\(modelCount)")
-            } else {
-                detail += L(" · MMKV 校验失败")
-            }
-        } else {
-            detail += L(" · 未找到 MMKV")
-        }
+        detail += L(" · MMKV %@ 项 · 机型 %@ 项", "\(map.count)", "\(state.jsonModels.count)")
         if paths.pluginPatched {
             detail += L(" · 已识别绕过插件 %@", "\(paths.pluginPatchedCount)/\(paths.pluginExpectedCount)")
         }
-        return ProbeResult(available: true, enabled: enabled,
-                           status: enabled ? L("已开启") : L("未开启"), detail: detail)
+        return ProbeResult(available: true, enabled: state.on,
+                           status: state.on ? L("已开启") : L("未开启"), detail: detail)
     }
 
     static func xhsApply(_ enabled: Bool) throws {
@@ -371,6 +426,7 @@ extension ExtraAppsStore {
         guard paths.patched || xhsSystemSupported() else {
             throw XHSError.failed(L("官方小红书液态玻璃要求 iOS 27.1 及以上，当前系统无法生效。"))
         }
+        try xhsVerifyRecentLaunchVersion(paths.container)
         guard let originalJSON = xhsReadFile(paths.json),
               let originalKV = xhsReadFile(paths.mmkv),
               let originalCRC = xhsReadFile(paths.crc) else {
@@ -379,44 +435,58 @@ extension ExtraAppsStore {
         guard let jsonObject = try JSONSerialization.jsonObject(with: originalJSON) as? [String: Any] else {
             throw XHSError.failed(L("小红书配置 JSON 结构异常"))
         }
-        var json = jsonObject
-        var map = try XHSConfigCodec.decodeMMKV(originalKV, crc: originalCRC)
-
-        guard let machine = xhsMachineModel() else {
+        let decodedMap: [String: Data]
+        do {
+            decodedMap = try XHSConfigCodec.decodeMMKV(originalKV, crc: originalCRC)
+        } catch {
+            throw XHSError.failed(error.localizedDescription)
+        }
+        guard let machine = extraMachineModel() else {
             throw XHSError.failed(L("无法读取本机硬件型号"))
         }
-        guard let modelName = xhsDeviceNames[machine] else {
-            throw XHSError.failed(L("尚未确认此硬件在小红书中的机型名称映射（%@）", machine))
-        }
+        let matchName = xhsDeviceNames[machine] ?? machine
+        let familyPrefix = xhsFamilyPrefix(machine)
 
-        let jsonModels = (json[xhsModelKey] as? [Any])?.compactMap { $0 as? String } ?? []
-        let kvModels: [String]
-        if let archive = map[xhsModelKey] {
-            kvModels = try XHSConfigCodec.modelArray(fromArchive: archive)
-        } else {
-            kvModels = []
-        }
+        var json = jsonObject
+        var map = decodedMap
+
+        // 保留已有合法条目，合并 JSON 与 MMKV 中的机型名单。
         var models: [String] = []
         var seen = Set<String>()
-        for model in jsonModels + kvModels + [machine, modelName] where seen.insert(model).inserted {
-            models.append(model)
-        }
-        if !enabled {
-            models.removeAll { $0 == machine || $0 == modelName }
-        }
-        guard models.count <= 64 else {
-            throw XHSError.failed(L("小红书机型识别名单过长"))
+        let existingJSON = xhsFilteredModels(json[xhsModelKey])
+        let existingKV = map[xhsModelKey].flatMap {
+            try? XHSConfigCodec.modelArray(fromArchive: $0)
+        } ?? []
+        for entry in existingJSON + existingKV where seen.insert(entry).inserted {
+            models.append(entry)
         }
 
-        for (key, profileValue) in xhsProfile {
-            let on = enabled ? profileValue : false
-            json[key] = on
-            map[key] = Data([on ? 1 : 0])
+        if enabled {
+            var desired: [String] = []
+            for entry in [familyPrefix, matchName, machine]
+                where !entry.isEmpty && entry.utf8.count < xhsMaxModelLength && !desired.contains(entry) {
+                desired.append(entry)
+            }
+            for entry in desired {
+                if models.contains(entry) { continue }
+                while models.count >= 64 { models.removeLast() }
+                models.append(entry)
+            }
+            if models.count > 64 { models.removeLast(models.count - 64) }
+
+            for (key, profileValue) in xhsProfile {
+                json[key] = profileValue
+                map[key] = Data([profileValue ? 1 : 0])
+            }
+            json[xhsCacheKey] = true
+            map[xhsCacheKey] = Data([1])
+        } else {
+            models = xhsFilteredModels(models, matchName: matchName)
+            json[xhsMainKey] = false
+            map[xhsMainKey] = Data([0])
         }
         json[xhsModelKey] = models
-        json[xhsCacheKey] = enabled
         map[xhsModelKey] = try XHSConfigCodec.archiveModelArray(models)
-        map[xhsCacheKey] = Data([enabled ? 1 : 0])
 
         let outputJSON: Data
         do {
@@ -430,55 +500,59 @@ extension ExtraAppsStore {
         }
         let outputKV = encoded[0]
         let outputCRC = encoded[1]
-        let wasLocked = xhsFlagsLocked(paths.json)
-        if wasLocked { xhsSetLock(paths.json, locked: false) }
-        func rollback() {
-            _ = xhsWriteFile(originalJSON, to: paths.json)
-            _ = xhsWriteFile(originalKV, to: paths.mmkv)
-            _ = xhsWriteFile(originalCRC, to: paths.crc)
-            if wasLocked { xhsSetLock(paths.json, locked: true) }
+
+        // 解除旧版本可能遗留的锁定；小红书需要以读写方式加载 JSON / MMKV，不能锁定。
+        for path in [paths.json, paths.mmkv, paths.crc] where extraIsFrozen(path) {
+            _ = extraSetFrozen(path, false)
         }
-        guard xhsWriteFile(outputJSON, to: paths.json),
-              xhsWriteFile(outputKV, to: paths.mmkv),
-              xhsWriteFile(outputCRC, to: paths.crc) else {
+        guard xhsConfigStillMatches(paths, json: originalJSON, mmkv: originalKV, crc: originalCRC) else {
+            throw XHSError.failed(L("小红书配置正在变化，请彻底退出小红书后重试"))
+        }
+
+        func rollback() {
+            _ = extraWritePreservingMode(originalJSON, paths.json)
+            _ = extraWritePreservingMode(originalKV, paths.mmkv)
+            _ = extraWritePreservingMode(originalCRC, paths.crc)
+        }
+        guard extraWritePreservingMode(outputJSON, paths.json),
+              extraWritePreservingMode(outputKV, paths.mmkv),
+              extraWritePreservingMode(outputCRC, paths.crc) else {
             rollback()
             throw XHSError.failed(L("写入小红书配置失败（小红书可能正在运行或权限不足）"))
         }
 
-        // 回读校验：任何一项不一致都恢复写入前的三份文件，避免留下半写入状态。
-        var readbackOK = false
-        if let readJSON = xhsReadFile(paths.json),
-           let readObject = try? JSONSerialization.jsonObject(with: readJSON) as? [String: Any],
-           let readKV = xhsReadFile(paths.mmkv),
-           let readCRC = xhsReadFile(paths.crc),
-           let readMap = try? XHSConfigCodec.decodeMMKV(readKV, crc: readCRC) {
-            readbackOK = readJSON == outputJSON && readKV == outputKV && readCRC == outputCRC
-            if readbackOK {
-                for (key, profileValue) in xhsProfile {
-                    let expected = enabled ? profileValue : false
-                    let jsonValue = (readObject[key] as? NSNumber)?.boolValue
-                    if jsonValue != expected || readMap[key] != Data([expected ? 1 : 0]) {
-                        readbackOK = false
-                        break
-                    }
-                }
-            }
-            if readbackOK {
-                let jsonModels = readObject[xhsModelKey] as? [String]
-                let kvModels = readMap[xhsModelKey].flatMap {
-                    try? XHSConfigCodec.modelArray(fromArchive: $0)
-                }
-                let jsonCache = (readObject[xhsCacheKey] as? NSNumber)?.boolValue
-                let kvCache = readMap[xhsCacheKey] == Data([enabled ? 1 : 0])
-                readbackOK = jsonModels == models && kvModels == models &&
-                    jsonCache == enabled && kvCache
-            }
-        }
-        guard readbackOK else {
+        // 回读字节与语义校验：任何不一致都恢复写入前的三份文件。
+        guard let readJSON = xhsReadFile(paths.json),
+              let readKV = xhsReadFile(paths.mmkv),
+              let readCRC = xhsReadFile(paths.crc),
+              readJSON == outputJSON, readKV == outputKV, readCRC == outputCRC,
+              let readObject = try? JSONSerialization.jsonObject(with: readJSON) as? [String: Any],
+              let readMap = try? XHSConfigCodec.decodeMMKV(readKV, crc: readCRC) else {
             rollback()
             throw XHSError.failed(L("小红书配置回读校验失败，已恢复写入前的配置"))
         }
-        // 不锁定 JSON：UF_IMMUTABLE 会让小红书配置中心无法写回新 hash，
-        // 导致每次启动重新拉取远端配置并覆盖 MMKV 中刚写入的开关。
+        let readState = xhsEvaluate(json: readObject, map: readMap, matchName: matchName)
+        var semanticOK = readState.jsonModels == models && readState.mmkvModels == models
+        if enabled {
+            semanticOK = semanticOK && readState.on
+            for (key, profileValue) in xhsProfile where semanticOK {
+                let jsonValue = (readObject[key] as? NSNumber)?.boolValue
+                if jsonValue != profileValue || readMap[key] != Data([profileValue ? 1 : 0]) {
+                    semanticOK = false
+                }
+            }
+            if semanticOK {
+                semanticOK = (readObject[xhsCacheKey] as? NSNumber)?.boolValue == true &&
+                    readMap[xhsCacheKey] == Data([1])
+            }
+        } else {
+            semanticOK = semanticOK && !readState.on &&
+                (readObject[xhsMainKey] as? NSNumber)?.boolValue == false &&
+                readMap[xhsMainKey] == Data([0])
+        }
+        guard semanticOK else {
+            rollback()
+            throw XHSError.failed(L("小红书配置回读校验失败，已恢复写入前的配置"))
+        }
     }
 }

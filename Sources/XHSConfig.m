@@ -58,6 +58,15 @@ static void XHSAppendVarint(NSMutableData *data, uint32_t value) {
         failure = @"MMKV 文件大小不受支持";
     }
     if (!failure && XHSU32(crc, 4) != 3) failure = @"仅支持已验证的 MMKV v3";
+    if (!failure) {
+        const uint8_t *meta = (const uint8_t *)crc.bytes;
+        for (NSUInteger i = 12; i < 28; i++) {
+            if (meta[i] != 0) {
+                failure = @"MMKV 配置为加密格式，未进行修改";
+                break;
+            }
+        }
+    }
     uint32_t size = failure ? 0 : XHSU32(data, 0);
     if (!failure && (size < 1 || size > data.length - 4 || XHSU32(crc, 28) != size)) {
         failure = @"MMKV 长度或元数据不一致";
@@ -163,9 +172,17 @@ static void XHSAppendVarint(NSMutableData *data, uint32_t value) {
     if (!encoded.length) return @[];
     NSSet *classes = [NSSet setWithObjects:NSArray.class, NSMutableArray.class,
                       NSString.class, NSMutableString.class, nil];
-    id array = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes fromData:encoded error:error];
+    NSError *modernError = nil;
+    id array = [NSKeyedUnarchiver unarchivedObjectOfClasses:classes fromData:encoded error:&modernError];
     if (![array isKindOfClass:NSArray.class]) {
-        if (error) *error = XHSKVError(@"机型列表不是已验证的 NSArray 编码");
+        @try {
+            array = [NSKeyedUnarchiver unarchiveObjectWithData:encoded];
+        } @catch (__unused NSException *exception) {
+            array = nil;
+        }
+    }
+    if (![array isKindOfClass:NSArray.class]) {
+        if (error) *error = modernError ?: XHSKVError(@"机型列表不是已验证的 NSArray 编码");
         return nil;
     }
     return array;

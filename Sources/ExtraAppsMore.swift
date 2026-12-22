@@ -31,6 +31,28 @@ extension ExtraAppsStore {
         return value.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
     }
 
+    /// 通过 sysctl 进程列表做应用名子串匹配；无权限或读不到时按未运行处理。
+    static func extraProcessRunning(_ name: String) -> Bool {
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
+        var size = 0
+        guard sysctl(&mib, u_int(mib.count), nil, &size, nil, 0) == 0, size > 0 else { return false }
+        let capacity = size / MemoryLayout<kinfo_proc>.stride + 16
+        var procs = [kinfo_proc](repeating: kinfo_proc(), count: capacity)
+        var actual = capacity * MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&mib, u_int(mib.count), &procs, &actual, nil, 0) == 0 else { return false }
+        let count = actual / MemoryLayout<kinfo_proc>.stride
+        for i in 0..<min(count, capacity) {
+            var comm = procs[i].kp_proc.p_comm
+            let text = withUnsafeBytes(of: &comm) { raw -> String in
+                let bytes = raw.bindMemory(to: CChar.self)
+                let length = bytes.prefix { $0 != 0 }.count
+                return String(decoding: bytes.prefix(length).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+            }
+            if text.localizedCaseInsensitiveContains(name) { return true }
+        }
+        return false
+    }
+
     static func extraIsFrozen(_ path: String) -> Bool {
         var st = stat()
         guard lstat(path, &st) == 0 else { return false }
